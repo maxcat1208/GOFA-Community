@@ -1944,6 +1944,13 @@ export const FleetDispatchBatchSchema = z.object({
   orderIds: z.array(z.string().min(1)).min(2)
 }).strict();
 
+/** Compact acknowledgement used by the dispatch UI for large batches. */
+export const FleetDispatchBatchAckSchema = z.object({
+  batchId: z.string().min(1),
+  accepted: z.number().int().min(2),
+  dueAt: z.string().datetime()
+}).strict();
+
 export const CarrierUpgradeRequestSchema = z.object({
   godstoneType: z.enum(GODSTONE_TYPES),
   expectedLevel: z.number().int().min(0).max(CONTRACT_MAX_CARRIER_LEVEL),
@@ -2023,6 +2030,26 @@ export const FleetOrderSchema = z.object({
   travelPlan: TravelPlanSchema,
   idempotencyKey: z.string()
 });
+
+/** Match the latest arrival shown for independent and synchronized dispatches. */
+export function summarizeFleetDispatch(batchId: string, orders: readonly Pick<FleetOrder, "dueAt">[]): FleetDispatchBatchAck {
+  const latest = orders.reduce((max, order) => Math.max(max, Date.parse(order.dueAt)), -Infinity);
+  return FleetDispatchBatchAckSchema.parse({
+    batchId, accepted: orders.length, dueAt: new Date(latest).toISOString()
+  });
+}
+
+// Older servers ignore ?summary=1 and return the complete receipt after committing.
+// Accept that same response without issuing a second command.
+export const FleetDispatchReceiptSchema = z.union([
+  FleetDispatchBatchAckSchema,
+  z.object({
+    batch: FleetDispatchBatchSchema,
+    orders: z.array(FleetOrderSchema).min(2)
+  }).strict().refine(({ batch, orders }) =>
+    batch.orderIds.length === orders.length && orders.every((order, i) => batch.orderIds[i] === order.id)
+  ).transform(({ batch, orders }) => summarizeFleetDispatch(batch.id, orders))
+]);
 
 export const CoordinatedAttackStatusSchema = z.enum(["scheduled", "locked", "resolving", "completed", "cancelled"]);
 export const CoordinatedAttackEntryStatusSchema = z.enum(["joined", "left", "locked", "resolving", "completed", "rejected"]);
@@ -2357,6 +2384,7 @@ export type FleetGroup = z.infer<typeof FleetGroupSchema>;
 export type FleetGroupMutationRequest = z.infer<typeof FleetGroupMutationRequestSchema>;
 export type FleetDispatchBatchRequest = z.infer<typeof FleetDispatchBatchRequestSchema>;
 export type FleetDispatchBatch = z.infer<typeof FleetDispatchBatchSchema>;
+export type FleetDispatchBatchAck = z.infer<typeof FleetDispatchBatchAckSchema>;
 export type CarrierUpgradeRequest = z.infer<typeof CarrierUpgradeRequestSchema>;
 export type CarrierUpgradeResult = z.infer<typeof CarrierUpgradeResultSchema>;
 export type TravelLeg = z.infer<typeof TravelLegSchema>;

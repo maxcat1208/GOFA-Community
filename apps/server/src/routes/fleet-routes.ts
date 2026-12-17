@@ -10,6 +10,7 @@ import {
   FleetLoadoutTransferRequestSchema,
   FleetOrderRequestSchema,
   FleetDispatchBatchRequestSchema,
+  summarizeFleetDispatch,
   FleetDispatchBatchSchema,
   FleetOrderSchema,
   FleetRecallRequestSchema,
@@ -600,7 +601,7 @@ export function registerFleetRoutes(app: FastifyInstance, options: RouteOptions)
     }
   });
 
-  app.post("/api/fleet-order-batches", async (request, reply) => {
+  app.post<{ Querystring: { summary?: string } }>("/api/fleet-order-batches", async (request, reply) => {
     const actorId = await requirePlayerId(request, reply, options);
     const audit = startCommandAudit(options.auditLogger, {
       requestId: String(request.id),
@@ -633,7 +634,11 @@ export function registerFleetRoutes(app: FastifyInstance, options: RouteOptions)
         }
       });
       audit.finish(result.replayed ? "replayed" : "accepted");
-      return reply.code(result.replayed ? 200 : 201).send({
+      const statusCode = result.replayed ? 200 : 201;
+      if (request.query.summary === "1") {
+        return reply.code(statusCode).send(summarizeFleetDispatch(result.batch.id, result.orders));
+      }
+      return reply.code(statusCode).send({
         batch: FleetDispatchBatchSchema.parse(result.batch),
         orders: FleetOrderSchema.array().parse(result.orders)
       });

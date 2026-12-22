@@ -23,7 +23,7 @@ import {
   isFreighterModel,
   travelPlanAtSpeed
 } from "@gofa/domain";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Database } from "./db.js";
 import {
   battleEngagements,
@@ -59,7 +59,7 @@ import {
   lockMothershipsForHostileCommand
 } from "./mothership-recovery.js";
 import { accrueLockedPlanetEconomy } from "./planet-economy.js";
-import { chunksByBindBudget, textArrayIncludes } from "./postgres-bulk.js";
+import { chunksByBindBudget, textArrayIncludes, textArrayParameter } from "./postgres-bulk.js";
 import { fleetLoadoutRevision } from "./fleet-loadout-revision.js";
 import {
   cargoTonnageMultiplierPpm,
@@ -271,15 +271,65 @@ export async function persistFleetOrderBatchState(
   await appendGameEvents(tx, state.planetEvents);
 }
 
+/**
+ * Build one INSERT for an arbitrary number of order rows. Each column is a
+ * single bound PostgreSQL array. Bind ISO dates as text because postgres-js
+ * with Drizzle can apply its scalar timestamp serializer to the entire array.
+ */
+export function buildFleetOrderRowsInsert(
+  orderRows: readonly (typeof fleetOrders.$inferInsert)[]
+): SQL {
+  return sql`
+    insert into ${fleetOrders} (
+      id, fleet_id, actor_id, kind, origin_planet_id, target_planet_id,
+      submitted_at, due_at, status, idempotency_key,
+      rule_version, travel_rule_version, seed
+    )
+    select
+      source.id,
+      source.fleet_id,
+      source.actor_id,
+      source.kind,
+      source.origin_planet_id,
+      source.target_planet_id,
+      source.submitted_at::timestamptz,
+      source.due_at::timestamptz,
+      source.status,
+      source.idempotency_key,
+      source.rule_version,
+      source.travel_rule_version,
+      source.seed
+    from unnest(
+      ${textArrayParameter(orderRows.map((row) => row.id))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.fleetId))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.actorId))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.kind))}::text[],
+      ${sql.param(orderRows.map((row) => row.originPlanetId ?? null))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.targetPlanetId))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.submittedAt.toISOString()))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.dueAt.toISOString()))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.status))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.idempotencyKey))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.battleRuleVersion))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.travelRuleVersion))}::text[],
+      ${textArrayParameter(orderRows.map((row) => row.seed))}::text[]
+    ) as source(
+      id, fleet_id, actor_id, kind, origin_planet_id, target_planet_id,
+      submitted_at, due_at, status, idempotency_key,
+      rule_version, travel_rule_version, seed
+    )
+  `;
+}
+
 export async function persistFleetOrderBatchMutations(
   tx: DatabaseTransaction,
   mutations: readonly FleetOrderBatchMutation[],
   mark: (stage: string) => void = () => {}
 ): Promise<void> {
   if (mutations.length === 0) return;
-  for (const batch of chunksByBindBudget(mutations.map((mutation) => mutation.orderRow), 32, 1_000)) {
-    await tx.insert(fleetOrders).values(batch);
-  }
+  // Avoid generating a VALUES placeholder for every column of every order.
+  const orderRows = mutations.map((mutation) => mutation.orderRow);
+  await tx.execute(buildFleetOrderRowsInsert(orderRows));
   mark("ordersWrite");
   const legRows = mutations.flatMap((mutation) => mutation.legRows);
   for (const batch of chunksByBindBudget(legRows, 12, 1_000)) {

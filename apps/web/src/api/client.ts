@@ -30,6 +30,11 @@ type QueryOptions = {
   headers?: Readonly<Record<string, string>>;
 };
 
+// Only concurrent fleet roster reads may share a request. No completed
+// response (including failures) becomes a cached no-store value.
+const NO_STORE_COALESCE_MS = 500;
+type NoStoreInflight = { expiresAt: number; promise: Promise<unknown> };
+
 export type ReadDomain = "map" | "identity" | "planet" | "fleet" | "scan" | "reports" | "social" | "session" | "mothership";
 const ALL_READ_DOMAINS: readonly ReadDomain[] = ["map", "identity", "planet", "fleet", "scan", "reports", "social", "session", "mothership"];
 
@@ -163,6 +168,7 @@ export class ApiClient {
   private dispatchReadEpoch = 0;
   private identityTransitions = 0;
   private readonly viewCache = new Map<string, { value: unknown; expiresAt: number }>();
+  private readonly noStoreInflight = new Map<string, NoStoreInflight>();
 
   /** For immediate read-only paint only; query() must still reconcile it. */
   public peekView<T = unknown>(path: string): T | null {
@@ -184,9 +190,25 @@ export class ApiClient {
 
   public query<T>(path: string, options?: QueryOptions): Promise<T> {
     const key = `${this.sessionIdentity ?? "anonymous"}:${path}`;
-    if (options?.cache === "no-store" || options?.signal) return this.request<T>("GET", path, undefined, options);
+    if (options?.cache === "no-store" || options?.signal) {
+      if (options.cache === "no-store" && !options.signal && path === "/api/fleets") {
+        const headers = Object.entries(options.headers ?? {}).sort(([a], [b]) => a.localeCompare(b));
+        const coalesceKey = JSON.stringify([this.sessionIdentity, path, headers]);
+        const shared = this.noStoreInflight.get(coalesceKey);
+        if (shared && shared.expiresAt > Date.now()) return shared.promise as Promise<T>;
+        const promise = this.request<T>("GET", path, undefined, options).finally(() => {
+          if (this.noStoreInflight.get(coalesceKey)?.promise === promise) {
+            this.noStoreInflight.delete(coalesceKey);
+          }
+        });
+        this.noStoreInflight.set(coalesceKey, { expiresAt: Date.now() + NO_STORE_COALESCE_MS, promise });
+        return promise;
+      }
+      return this.request<T>("GET", path, undefined, options);
+    }
     const reload = options?.cache === "reload";
     if (reload) {
+      if (path === "/api/fleets") this.noStoreInflight.clear();
       // A foreground refresh must not join an older notification read. Keep
       // the last display snapshot available while this request is pending,
       // but prevent any superseded response from repopulating the caches.
@@ -433,6 +455,7 @@ export class ApiClient {
     this.readInflight.clear();
     this.reloadGenerations.clear();
     this.viewCache.clear();
+    this.noStoreInflight.clear();
   }
 
   public invalidateDomains(...domains: ReadDomain[]): void {
@@ -449,6 +472,7 @@ export class ApiClient {
   }
 
   public invalidateDispatchReads(): void {
+    this.noStoreInflight.clear();
     this.dispatchReadEpoch++;
     this.dispatchReadCache.clear();
   }

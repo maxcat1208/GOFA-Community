@@ -5,8 +5,7 @@ import { createApp } from "./app.js";
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) throw new Error("DATABASE_URL is required");
 
-// Keep this pool separate from the settlement worker's connection budget.
-const db = createDatabase(databaseUrl, { max: 24 });
+const db = createDatabase(databaseUrl);
 const app = createApp({ db });
 serveCommunity(app);
 let closing = false;
